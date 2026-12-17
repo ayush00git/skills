@@ -1,0 +1,141 @@
+---
+name: use-tika
+description: how to extract text and metadata from documents (PDF, Word, Excel, PowerPoint, HTML, email) with Apache Tika
+license: Apache 2.0
+---
+
+To extract text from documents in an endpoint, first use the tool `add-tika` to add the Tika client to your endpoint. This makes available:
+- `ctx.TIKA` — the Tika client
+- `ctx.TIKA_URL` — the Tika server URL (default `http://tika:9998`)
+
+`ctx.TIKA` has three methods:
+- `ctx.TIKA.extract(data, content_type=None)` returns the document text as a `str`
+- `ctx.TIKA.metadata(data, content_type=None)` returns the document metadata as a `dict`
+- `ctx.TIKA.version()` returns the Tika version as a `str`
+
+Rules:
+- `data` is always the raw document **bytes**. Never pass a file path, an S3 key or a URL.
+- `content_type` is optional. Tika detects the type itself; pass it when you know it.
+- Do not install a Tika library. The client is already in the endpoint.
+- Tika can take a while on big files. Process one document per request.
+
+## Verifying Tika works
+
+```python
+def verify_tika(args, ctx=None):
+    html = b"<html><body><p>trustant-tika-ok</p></body></html>"
+    text = ctx.TIKA.extract(html, "text/html")
+    if "trustant-tika-ok" not in text:
+        raise RuntimeError("Tika extraction does not match")
+    return {"connected": True, "version": ctx.TIKA.version()}
+```
+
+## Extracting text from a file stored in S3
+
+Use the tool `add-s3` too, so the endpoint has both `ctx.S3_CLIENT` and `ctx.TIKA`:
+
+```python
+def extract_from_s3(args, ctx=None):
+    key = args.get("key", "")
+    obj = ctx.S3_CLIENT.get_object(Bucket=ctx.S3_DATA, Key=key)
+    data = obj["Body"].read()
+    text = ctx.TIKA.extract(data, obj.get("ContentType"))
+    return {"key": key, "chars": len(text), "text": text[:2000]}
+```
+
+## Extracting text from an uploaded file
+
+The browser sends the file as base64 in a JSON field:
+
+```python
+import base64
+
+def extract_upload(args, ctx=None):
+    data = base64.b64decode(args.get("file", ""))
+    text = ctx.TIKA.extract(data)
+    return {"name": args.get("name", ""), "text": text}
+```
+
+## Reading metadata
+
+```python
+def document_info(data, ctx):
+    meta = ctx.TIKA.metadata(data)
+    return {
+        "type": meta.get("Content-Type"),
+        "pages": meta.get("xmpTPg:NPages"),
+        "title": meta.get("dc:title"),
+        "author": meta.get("dc:creator"),
+    }
+```
+
+## Splitting text into chunks
+
+Before storing text for search, split it into chunks of about 1000 characters with a small overlap:
+
+```python
+def chunk_text(text, size=1000, overlap=150):
+    text = " ".join(text.split())
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(start + size, len(text))
+        if end < len(text):
+            space = text.rfind(" ", start + size // 2, end)
+            if space > start:
+                end = space
+        chunks.append(text[start:end].strip())
+        if end >= len(text):
+            break
+        start = max(end - overlap, start + 1)
+    return [c for c in chunks if c]
+```
+
+## Making documents searchable (Milvus full-text search)
+
+Use the tool `add-milvus` too. Milvus 2.5+ indexes text with BM25 itself, so no embedding model is needed.
+Create the collection once, in the private setup action `setup/collection`:
+
+```python
+from pymilvus import DataType, Function, FunctionType
+
+def create_collection(m, name="docs"):
+    if m.has_collection(name):
+        return
+    schema = m.create_schema(auto_id=True)
+    schema.add_field("id", DataType.INT64, is_primary=True)
+    schema.add_field("doc", DataType.VARCHAR, max_length=1024)
+    schema.add_field("chunk", DataType.INT64)
+    schema.add_field("text", DataType.VARCHAR, max_length=8192, enable_analyzer=True)
+    schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
+    schema.add_function(Function(name="text_bm25", function_type=FunctionType.BM25,
+                                 input_field_names=["text"], output_field_names=["sparse"]))
+    idx = m.prepare_index_params()
+    idx.add_index(field_name="sparse", index_type="SPARSE_INVERTED_INDEX", metric_type="BM25")
+    m.create_collection(name, schema=schema, index_params=idx)
+```
+
+Store the chunks of a document. Delete the old chunks first, so a re-import replaces them.
+Insert only `doc`, `chunk` and `text`: Milvus fills `sparse` itself.
+
+```python
+def index_document(ctx, key, text, name="docs"):
+    m = ctx.MILVUS
+    m.delete(name, filter=f'doc == "{key}"')
+    rows = [{"doc": key, "chunk": i, "text": c} for i, c in enumerate(chunk_text(text))]
+    m.insert(name, rows)
+    return len(rows)
+```
+
+Search with the plain question text:
+
+```python
+def search_documents(ctx, question, limit=4, name="docs"):
+    m = ctx.MILVUS
+    m.load_collection(name)
+    hits = m.search(name, data=[question], anns_field="sparse", limit=limit,
+                    output_fields=["doc", "text"], search_params={"metric_type": "BM25"})
+    return [{"doc": h["entity"]["doc"], "text": h["entity"]["text"], "score": h["distance"]} for h in hits[0]]
+```
+
+To answer questions about the documents, put the search results in a system message before the user question and tell the model to cite them and to say when they do not contain the answer.
