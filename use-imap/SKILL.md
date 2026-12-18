@@ -82,6 +82,7 @@ def find_new(conn, last_uid=0, days=30):
 ```
 
 Import the oldest UIDs first, at most 20, and save the last UID in Redis after each email. The next request continues from there.
+Use one Redis hash per account, with the mailbox name as the field: `ctx.REDIS.hset(key, mailbox, value)`. The platform does not allow `SCAN` or `KEYS`.
 Also save `conn.response("UIDVALIDITY")[1][0]`. When it changes, the old UIDs are not valid: start again from 0.
 
 ## Reading an email
