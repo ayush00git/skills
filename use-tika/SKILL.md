@@ -39,7 +39,7 @@ def main(args, ctx=None):
         return {"ok": False, "error": str(e)}
 ```
 
-`main` always returns one plain dict. Never return a tuple or a status code. On any failure return `{"ok": False, "error": "<message>"}`.
+`main` always returns one plain dict. Never return a tuple or a status code. Every successful response includes `"ok": True`. On any failure return `{"ok": False, "error": "<message>"}`.
 
 ## Verifying Tika works
 
@@ -103,6 +103,19 @@ def document_info(data, ctx):
     }
 ```
 
+The title of a document is its own title, or the file name when it has none:
+
+```python
+def document_title(meta, key):
+    title = meta.get("dc:title") or ""
+    if isinstance(title, list):
+        title = title[0]
+    return (title.strip() or key.rsplit("/", 1)[-1])[:250]
+```
+
+Store the title with every chunk, and return that stored title everywhere. To list the documents, read Milvus: do not read S3 or call Tika.
+Keep the original file name in the S3 key, so uploading the same file again replaces the document.
+
 ## Splitting text into chunks
 
 Before storing text for search, split it into chunks of about 1000 characters with a small overlap:
@@ -139,6 +152,7 @@ def create_collection(m, name="docs"):
     schema = m.create_schema(auto_id=True)
     schema.add_field("id", DataType.INT64, is_primary=True)
     schema.add_field("doc", DataType.VARCHAR, max_length=1024)
+    schema.add_field("title", DataType.VARCHAR, max_length=1024)
     schema.add_field("chunk", DataType.INT64)
     schema.add_field("text", DataType.VARCHAR, max_length=8192, enable_analyzer=True)
     schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
@@ -150,20 +164,31 @@ def create_collection(m, name="docs"):
 ```
 
 Store the chunks of a document. Delete the old chunks first, so a re-import replaces them.
-Insert only `doc`, `chunk` and `text`: Milvus fills `sparse` itself.
+Insert only `doc`, `title`, `chunk` and `text`: Milvus fills `sparse` itself.
 Always build a filter with `json.dumps`, because a file name can contain quotes.
 Call `create_collection` before the first use, so the endpoint also works when setup has not run:
 
 ```python
 import json
 
-def index_document(ctx, key, text, name="docs"):
+def index_document(ctx, key, title, text, name="docs"):
     m = ctx.MILVUS
     create_collection(m, name)
     m.delete(name, filter=f"doc == {json.dumps(key, ensure_ascii=False)}")
-    rows = [{"doc": key, "chunk": i, "text": c} for i, c in enumerate(chunk_text(text))]
+    rows = [{"doc": key, "title": title, "chunk": i, "text": c} for i, c in enumerate(chunk_text(text))]
     m.insert(name, rows)
     return len(rows)
+```
+
+List the documents from their first chunk:
+
+```python
+def list_documents(ctx, name="docs"):
+    m = ctx.MILVUS
+    create_collection(m, name)
+    m.load_collection(name)
+    rows = m.query(name, filter="chunk == 0", output_fields=["doc", "title"], limit=16384)
+    return [{"doc": r["doc"], "title": r["title"]} for r in rows]
 ```
 
 Search with the plain question text:
@@ -174,8 +199,8 @@ def search_documents(ctx, question, limit=4, name="docs"):
     create_collection(m, name)
     m.load_collection(name)
     hits = m.search(name, data=[question], anns_field="sparse", limit=limit,
-                    output_fields=["doc", "text"], search_params={"metric_type": "BM25"})
-    return [{"doc": h["entity"]["doc"], "text": h["entity"]["text"], "score": h["distance"]} for h in hits[0]]
+                    output_fields=["doc", "title", "text"], search_params={"metric_type": "BM25"})
+    return [{"doc": h["entity"]["doc"], "title": h["entity"]["title"], "text": h["entity"]["text"], "score": h["distance"]} for h in hits[0]]
 ```
 
 To answer questions about the documents, put the search results in a system message before the user question and tell the model to cite them and to say when they do not contain the answer.
