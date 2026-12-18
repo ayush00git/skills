@@ -19,6 +19,28 @@ Rules:
 - Do not install a Tika library. The client is already in the endpoint.
 - Tika can take a while on big files. Process one document per request.
 
+## Writing the endpoint
+
+One action serves every HTTP method. The method is in `args["__ow_method"]`, in lower case: `"get"`, `"post"`, `"delete"`.
+Query parameters and JSON body fields are top-level keys of `args`. Choose the operation by the method first, then by the fields:
+
+```python
+def main(args, ctx=None):
+    method = args.get("__ow_method", "get").lower()
+    try:
+        if method == "get":
+            return {"ok": True, "key": args.get("key", "")}
+        if method == "delete":
+            return {"ok": True}
+        if method == "post":
+            return {"ok": True}
+        return {"ok": False, "error": "method not supported"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+```
+
+`main` always returns one plain dict. Never return a tuple or a status code. On any failure return `{"ok": False, "error": "<message>"}`.
+
 ## Verifying Tika works
 
 ```python
@@ -35,13 +57,25 @@ def verify_tika(args, ctx=None):
 Use the tool `add-s3` too, so the endpoint has both `ctx.S3_CLIENT` and `ctx.TIKA`:
 
 ```python
+import mimetypes
+
+def content_type(key, stored=None):
+    if stored in (None, "", "binary/octet-stream", "application/octet-stream"):
+        return mimetypes.guess_type(key)[0]
+    return stored
+
 def extract_from_s3(args, ctx=None):
     key = args.get("key", "")
     obj = ctx.S3_CLIENT.get_object(Bucket=ctx.S3_DATA, Key=key)
     data = obj["Body"].read()
-    text = ctx.TIKA.extract(data, obj.get("ContentType"))
+    text = ctx.TIKA.extract(data, content_type(key, obj.get("ContentType")))
     return {"key": key, "chars": len(text), "text": text[:2000]}
 ```
+
+S3 returns `binary/octet-stream` when no type was stored. Never pass that to Tika: `content_type` above handles it.
+When you upload a file to S3, set `ContentType` if `content_type(name)` is not `None`.
+
+If the extracted text is empty, do not index the document. Return the error `no text found in the document`.
 
 ## Extracting text from an uploaded file
 
@@ -117,11 +151,16 @@ def create_collection(m, name="docs"):
 
 Store the chunks of a document. Delete the old chunks first, so a re-import replaces them.
 Insert only `doc`, `chunk` and `text`: Milvus fills `sparse` itself.
+Always build a filter with `json.dumps`, because a file name can contain quotes.
+Call `create_collection` before the first use, so the endpoint also works when setup has not run:
 
 ```python
+import json
+
 def index_document(ctx, key, text, name="docs"):
     m = ctx.MILVUS
-    m.delete(name, filter=f'doc == "{key}"')
+    create_collection(m, name)
+    m.delete(name, filter=f"doc == {json.dumps(key, ensure_ascii=False)}")
     rows = [{"doc": key, "chunk": i, "text": c} for i, c in enumerate(chunk_text(text))]
     m.insert(name, rows)
     return len(rows)
@@ -132,6 +171,7 @@ Search with the plain question text:
 ```python
 def search_documents(ctx, question, limit=4, name="docs"):
     m = ctx.MILVUS
+    create_collection(m, name)
     m.load_collection(name)
     hits = m.search(name, data=[question], anns_field="sparse", limit=limit,
                     output_fields=["doc", "text"], search_params={"metric_type": "BM25"})
