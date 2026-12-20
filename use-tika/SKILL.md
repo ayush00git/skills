@@ -64,13 +64,29 @@ def content_type(key, stored=None):
         return mimetypes.guess_type(key)[0]
     return stored
 
+PREFIX = "docs/"
+
+def document_key(value):
+    # only uploaded documents: the rest of the bucket must stay private
+    key = str(value or "")
+    if not key.startswith(PREFIX) or key == PREFIX or ".." in key.split("/"):
+        raise ValueError("invalid key")
+    return key
+
+def upload_key(file_name):
+    return PREFIX + file_name.replace("\\", "/").rsplit("/", 1)[-1].lstrip(".")
+
 def extract_from_s3(args, ctx=None):
-    key = args.get("key", "")
+    key = document_key(args.get("key"))
     obj = ctx.S3_CLIENT.get_object(Bucket=ctx.S3_DATA, Key=key)
     data = obj["Body"].read()
     text = ctx.TIKA.extract(data, content_type(key, obj.get("ContentType")))
-    return {"key": key, "chars": len(text), "text": text[:2000]}
+    return {"ok": True, "key": key, "size": len(data), "chars": len(text), "text": text[:2000],
+            "modified": str(obj.get("LastModified") or "")}
 ```
+
+Every request that takes a `key` must check it with `document_key`. Without this check, anyone can read every file in the bucket.
+`size`, `chars` and the number of chunks are numbers, not strings.
 
 S3 returns `binary/octet-stream` when no type was stored. Never pass that to Tika: `content_type` above handles it.
 When you upload a file to S3, set `ContentType` if `content_type(name)` is not `None`.
@@ -87,7 +103,7 @@ import base64
 def extract_upload(args, ctx=None):
     data = base64.b64decode(args.get("file", ""))
     text = ctx.TIKA.extract(data)
-    return {"name": args.get("name", ""), "text": text}
+    return {"ok": True, "key": upload_key(args.get("name", "")), "text": text}
 ```
 
 ## Reading metadata
@@ -140,7 +156,7 @@ def chunk_text(text, size=1000, overlap=150):
 
 ## Making documents searchable (Milvus full-text search)
 
-Use the tool `add-milvus` too. Milvus 2.5+ indexes text with BM25 itself, so no embedding model is needed.
+Use the tool `add-milvus` too, on every action that uses `ctx.MILVUS`: both on the endpoint and on `setup/collection`. Milvus 2.5+ indexes text with BM25 itself, so no embedding model is needed.
 Create the collection once, in the private setup action `setup/collection`:
 
 ```python
