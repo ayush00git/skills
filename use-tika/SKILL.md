@@ -111,7 +111,7 @@ def upload_document(args, ctx=None):
 ```
 
 The browser sends, for each part and in order, `{"name", "upload", "part", "parts", "file"}`:
-- `upload` is the same random id for all the parts: `crypto.randomUUID()`
+- `upload` is the same for all the parts: a random hexadecimal id of 32 characters, made with `crypto.getRandomValues` (`crypto.randomUUID` does not exist on http pages)
 - `part` starts from 0, `parts` is the number of parts
 - `file` is the base64 of that part: cut the file with `file.slice(start, start + 700000)` before the base64 conversion
 
