@@ -4,7 +4,7 @@ description: how to read Oracle, SQL Server, MySQL, PostgreSQL and SQLite databa
 license: Apache 2.0
 ---
 
-This skill has three tested files in its folder. Copy them unchanged into the folder of the endpoint, for example `packages/v1/db/`:
+This skill has three tested files in its folder. Copy them unchanged into the folder of the endpoint, for example `packages/v1/db/`. Every action has its own files and cannot import the files of another action: a setup action that uses `storage.py` needs its own copy in its folder, for example `packages/setup/db-storage/storage.py`.
 
 - `databases.py`: connects to the five databases and reads them
 - `storage.py`: keeps the imported tables in PostgreSQL and makes them searchable in Milvus
@@ -41,6 +41,31 @@ record = {"engine": "mysql", "host": "db.example.com", "port": 3306, "database":
 - `storage.search(m, account, query, limit)` searches rows and table summaries
 - `storage.delete(pg, m, account, schema, table)` deletes one copy, `storage.delete(pg, m, account)` deletes all of them
 
+## The endpoint
+
+`main` must never raise. The functions below raise `ValueError` for the user to see, so catch everything in one place, around all the code, the sign-in included:
+
+```python
+def main(args, ctx=None):
+    try:
+        return handle(args, ctx)
+    except ValueError as e:
+        return {"ok": False, "error": str(e)}
+    except Exception as e:
+        print("database error:", type(e).__name__, e)
+        return {"ok": False, "error": f"Database request failed: {type(e).__name__}"}
+```
+
+Write your code in `handle(args, ctx)`. Choose by `args["__ow_method"]` (`"get"`, `"post"`, `"delete"`), then by `args.get("action")`. Handle the sign-in and the sign-out first; every other request starts with `record = load_session(ctx, token)`. Every successful response includes `"ok": True`. Query parameters arrive as strings: convert numbers with `int`.
+
+The setup action is only this:
+
+```python
+def main(args, ctx=None):
+    import storage
+    return {"ok": True, "created": storage.ensure_storage(ctx.POSTGRESQL, ctx.MILVUS)}
+```
+
 ## Signing in
 
 The endpoint is public, so refuse hosts inside the cluster:
@@ -57,7 +82,11 @@ def check_host(value):
     host = str(value or "").strip().lower().rstrip(".")
     if not re.fullmatch(r"[a-z0-9_-]+(\.[a-z0-9_-]+)+", host) or host.endswith((".local", ".svc", ".localhost", ".internal")):
         raise ValueError("invalid database host")
-    for info in socket.getaddrinfo(host, None):
+    try:
+        addresses = socket.getaddrinfo(host, None)
+    except OSError:
+        raise ValueError("database host not found")
+    for info in addresses:
         address = ipaddress.ip_address(info[4][0])
         if address.is_loopback or address.is_link_local or address.is_unspecified:
             raise ValueError("invalid database host")
@@ -67,12 +96,19 @@ def sign_in(args, ctx=None):
     engine = str(args.get("engine", "")).lower()
     if engine not in databases.PORTS:
         raise ValueError("unknown engine")
+    missing = [k for k in ("host", "database", "username", "password") if not args.get(k)]
+    if missing:
+        raise ValueError(f"missing: {', '.join(missing)}")
     record = {"engine": engine, "host": check_host(args.get("host")), "port": int(args.get("port") or databases.PORTS[engine]),
               "database": args["database"], "username": args["username"], "password": args["password"], "tls": bool(args.get("tls"))}
     # the account is everything except the password
     identity = [record[k] for k in ("engine", "host", "port", "database", "username")]
     record["account"] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
-    conn = databases.connect(record)
+    try:
+        conn = databases.connect(record)
+    except Exception as e:
+        print("sign-in failed:", type(e).__name__)
+        raise ValueError("Could not open the database: check the address, the user and the password")
     try:
         tables = len(databases.list_tables(conn, record))
     finally:
@@ -121,7 +157,21 @@ def open_database(ctx, record):
     return databases.connect(record), record
 ```
 
-At sign-out delete the Redis key and, for SQLite, the S3 object `record["key"]`.
+The sign-in with a file returns the number of tables too, like the other one.
+
+Sign out:
+
+```python
+def sign_out(ctx, token):
+    key = f"{ctx.REDIS_PREFIX}db-session:{token}"
+    raw = ctx.REDIS.get(key) if token else None
+    if raw:
+        record = json.loads(raw)
+        if record.get("key"):
+            ctx.S3_CLIENT.delete_object(Bucket=ctx.S3_DATA, Key=record["key"])
+        ctx.REDIS.delete(key)
+    return {"ok": True}
+```
 
 ## Importing a table
 
