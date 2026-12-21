@@ -95,16 +95,27 @@ If the extracted text is empty, do not index the document. Return the error `no 
 
 ## Extracting text from an uploaded file
 
-The browser sends the file as base64 in a JSON field:
+The browser sends the file as base64 in a JSON field. The platform refuses requests over 1 MB, so files over 700 KB must be sent in parts.
+Copy the file `uploads.py` from the folder of this skill into the folder of the endpoint. It handles both small files and parts:
 
 ```python
-import base64
-
-def extract_upload(args, ctx=None):
-    data = base64.b64decode(args.get("file", ""))
-    text = ctx.TIKA.extract(data)
-    return {"ok": True, "key": upload_key(args.get("name", "")), "text": text}
+def upload_document(args, ctx=None):
+    import uploads
+    content, reply = uploads.receive(ctx, args)
+    if reply:
+        return reply  # more parts are coming
+    key = upload_key(args.get("name", ""))
+    ctx.S3_CLIENT.put_object(Bucket=ctx.S3_DATA, Key=key, Body=content)
+    text = ctx.TIKA.extract(content, content_type(key))
+    return {"ok": True, "key": key, "text": text}
 ```
+
+The browser sends, for each part and in order, `{"name", "upload", "part", "parts", "file"}`:
+- `upload` is the same random id for all the parts: `crypto.randomUUID()`
+- `part` starts from 0, `parts` is the number of parts
+- `file` is the base64 of that part: cut the file with `file.slice(start, start + 700000)` before the base64 conversion
+
+Every reply before the last is `{"ok": true, "received": <n>}`. Only the last reply has the result.
 
 ## Reading metadata
 
